@@ -394,64 +394,74 @@ if (isBuild) {
   })
 
   /**
-   * Holds the page's hello, and every message after it, in order. The page
-   * says hello when `release()` sends them.
+   * Makes the page late: `hello` keeps back its hello and every message after
+   * it, in order, on an open socket. `connection` opens no socket to the
+   * server, so nothing the server sends reaches the page. `release()` lets
+   * the page go on.
    */
-  async function holdHello() {
-    let holding = true
-    const held: (string | Buffer)[] = []
-    let server!: { send: (message: string | Buffer) => void }
+  async function holdPage(late: 'hello' | 'connection') {
+    let held: (string | Buffer)[] | undefined = []
+    let flush = (_messages: (string | Buffer)[]) => {}
     await page.routeWebSocket(/.*/, (ws) => {
-      server = ws.connectToServer()
+      let server = late === 'hello' || !held ? ws.connectToServer() : undefined
       ws.onMessage((message) => {
         if (
-          holding &&
-          (held.length > 0 || String(message).includes('vite:client-connected'))
+          held &&
+          (!server ||
+            held.length > 0 ||
+            String(message).includes('vite:client-connected'))
         ) {
           held.push(message)
         } else {
-          server.send(message)
+          server!.send(message)
         }
       })
+      flush = (messages) => {
+        server ??= ws.connectToServer()
+        for (const message of messages) server.send(message)
+      }
     })
     onTestFinished(() => page.unrouteAll({ behavior: 'ignoreErrors' }))
     return {
       release() {
-        holding = false
-        for (const message of held.splice(0)) server.send(message)
+        const messages = held!
+        held = undefined
+        flush(messages)
       },
     }
   }
 
-  test('a page that says hello after an update still gets it', async () => {
-    await expect.poll(() => page.textContent('.hmr')).toBe('hello')
-
-    const hello = await holdHello()
-    onTestFinished(async () => {
-      editFile('hmr.js', (code) =>
-        code.replace("const foo = 'hello-late'", "const foo = 'hello'"),
-      )
+  for (const late of ['hello', 'connection'] as const) {
+    test(`a page whose ${late} comes after an update still gets it`, async () => {
       await expect.poll(() => page.textContent('.hmr')).toBe('hello')
-    })
 
-    await page.reload()
-    await page.waitForFunction(() => document.readyState === 'complete')
-    const serverLogIndex = serverLogs.length
-    editFile('hmr.js', (code) =>
-      code.replace("const foo = 'hello'", "const foo = 'hello-late'"),
-    )
-    // the push goes out before the page says hello
-    await expect
-      .poll(() =>
-        serverLogs
-          .slice(serverLogIndex)
-          .some((l) => l.includes('hmr update') && l.includes('hmr.js')),
+      const latePage = await holdPage(late)
+      onTestFinished(async () => {
+        editFile('hmr.js', (code) =>
+          code.replace("const foo = 'hello-late'", "const foo = 'hello'"),
+        )
+        await expect.poll(() => page.textContent('.hmr')).toBe('hello')
+      })
+
+      await page.reload()
+      await page.waitForFunction(() => document.readyState === 'complete')
+      const serverLogIndex = serverLogs.length
+      editFile('hmr.js', (code) =>
+        code.replace("const foo = 'hello'", "const foo = 'hello-late'"),
       )
-      .toBe(true)
-    hello.release()
+      // the push goes out while the page is held
+      await expect
+        .poll(() =>
+          serverLogs
+            .slice(serverLogIndex)
+            .some((l) => l.includes('hmr update') && l.includes('hmr.js')),
+        )
+        .toBe(true)
+      latePage.release()
 
-    await expect.poll(() => page.textContent('.hmr')).toBe('hello-late')
-  })
+      await expect.poll(() => page.textContent('.hmr')).toBe('hello-late')
+    })
+  }
 
   test('the error page of a failed request keeps its overlay', async () => {
     let hellos = 0
@@ -474,11 +484,11 @@ if (isBuild) {
     expect(await errorPage.isVisible('vite-error-overlay')).toBe(true)
   })
 
-  test('a page that says hello after a build error shows it, and its fix clears it', async () => {
+  test('a page that connects after a build error shows it, and its fix clears it', async () => {
     await expect.poll(() => page.textContent('.hmr')).toBe('hello')
 
     const original = readFile('hmr.js')
-    const hello = await holdHello()
+    const latePage = await holdPage('connection')
     onTestFinished(async () => {
       editFile('hmr.js', () => original)
       await expect.poll(() => page.isVisible('vite-error-overlay')).toBe(false)
@@ -491,11 +501,11 @@ if (isBuild) {
     editFile('hmr.js', (code) =>
       code.replace("const foo = 'hello'", "const foo = 'hello"),
     )
-    // the error goes out before the page says hello
+    // the error goes out while the page is held
     await expect
       .poll(() => serverLogs.slice(serverLogIndex))
       .toContainEqual(expect.stringContaining('Build error'))
-    hello.release()
+    latePage.release()
     await expect.poll(() => page.isVisible('vite-error-overlay')).toBe(true)
 
     editFile('hmr.js', (code) =>
