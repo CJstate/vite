@@ -87,8 +87,7 @@ export interface BundledDevControl {
   settle: (runner?: ModuleRunner) => Promise<void>
   /**
    * Starts another runner. Its client says hello now: it gets the server
-   * state, and the pushes from now on. Close the fixture runner first: all runners get the
-   * pushes of every client, as they share the HMR channel.
+   * state, and the pushes from now on.
    */
   openRunner: () => ModuleRunner
 }

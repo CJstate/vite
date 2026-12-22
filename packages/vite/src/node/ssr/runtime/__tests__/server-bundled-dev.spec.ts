@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import type { DevRuntime } from 'rolldown/experimental/runtime'
 import { describe, expect, vi } from 'vitest'
 import { promiseWithResolvers } from '../../../../shared/utils'
@@ -460,6 +462,49 @@ describe('the shared client on real updates', () => {
       expect(bundled.runtime().appliedGen).toBe(push.gen)
       expect(bundled.reloadNeeded()).toStrictEqual([])
     })
+  })
+})
+
+describe('the channel that in-process runners share', () => {
+  it.override('files', {
+    'main.js': `export { value } from './dep.js'\nimport.meta.hot.accept()\n`,
+    'dep.js': `export const value = 'dep 1'\n`,
+  })
+
+  it('brings each push once to each of two runners', async ({
+    runner,
+    bundled,
+  }) => {
+    const second = bundled.openRunner()
+    await runner.import('/main.js')
+    await second.import('/main.js')
+
+    await bundled.edit('dep.js', `export const value = 'dep 2'\n`)
+    for (const each of [runner, second]) {
+      await bundled.settle(each)
+      expect(each._bundledDevHmrClient!.handlePush).toHaveBeenCalledOnce()
+      expect((await each.import('/main.js')).value).toBe('dep 2')
+    }
+    expect(bundled.reloadNeeded()).toStrictEqual([])
+  })
+
+  it('brings a build error to the runner, and then the fix', async ({
+    root,
+    runner,
+    bundled,
+  }) => {
+    await runner.import('/main.js')
+    const logged = promiseWithResolvers<unknown>()
+    vi.spyOn(runner.hmrClient!.logger, 'error').mockImplementation(
+      logged.resolve,
+    )
+
+    fs.writeFileSync(path.join(root, 'dep.js'), 'export const value =\n')
+    expect(await logged.promise).toContain('Build failed')
+
+    await bundled.edit('dep.js', `export const value = 'dep 2'\n`)
+    await bundled.settle()
+    expect((await runner.import('/main.js')).value).toBe('dep 2')
   })
 })
 
